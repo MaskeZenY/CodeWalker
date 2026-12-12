@@ -27,3 +27,15 @@ pwsh -NoProfile -File ./MapSurvey/Survey-GtaArea.ps1 `
 The radius uses the XY plane at all elevations. Large assets touching the area may have pivots farther away. Exported YMAP files are complete source tiles. Use the filtered placements in `survey.json` to decide which entities to retain when importing. Sector collisions and occlusion files are candidates for visual review. The inventory reports unresolved references and archive or export errors for follow-up.
 
 Inspect the pack in Blender with Sollumz, starting with the target placement and its source drawable. The CLI writes reference files outside the GTA installation. Keep the extracted game assets local. CodeWalker DLLs and game assets are supplied by the user and are absent from this repository's survey directory.
+
+## Context preview and runtime verification
+
+For a real building, import its source YMAP, YTYP, drawable and relevant collisions in Sollumz. Compare the linked Blender instance with the YMAP world transformation before planning an interior. This preserves orientation and lets you take real dimensions from the reference meshes.
+
+`Render-MloContext.py` creates a context PNG through a running Blender MCP session with Sollumz enabled. It imports resolved high-detail YDR files, places them with the MapSurvey transforms and renders a placed collection instance from the active scene. It uses Blender's Workbench renderer. Its JSON reports omitted placements and import failures.
+
+```powershell
+python ./MapSurvey/Render-MloContext.py --survey ./mission-row-survey/survey.json --instance mz_mrpd_pavilion.001 --eye 452 -1052 51 --target 423 -1011 28 --output ./mission-row-context.png
+```
+
+Supply the name of the actual instance in the active scene. The command needs Python 3.10+ and `uvx` on PATH (or pass `--uvx`). Use a survey with assets, rather than an inventory-only report. See the [FiveM runtime probe](fivem/) for floor, wall, portal and screenshot checks against the placed map.
