@@ -3,7 +3,8 @@
 .SYNOPSIS
 Reads a sector of a local GTA V Legacy installation with CodeWalker and exports a Sollumz reference pack.
 .DESCRIPTION
-X and Y are GTA world coordinates in metres. The search uses XY, including all elevations.
+Search by world coordinates, or omit X and Y and pass an archetype name or hexadecimal hash.
+In name mode, the survey locates the active YMAP instance before collecting the surrounding area.
 The output directory must be new or empty. The GTA installation is read-only.
 Attribution: asset decoding and XML serialization are provided by the user's CodeWalker installation.
 #>
@@ -11,16 +12,25 @@ Attribution: asset decoding and XML serialization are provided by the user's Cod
 param(
     [Parameter(Mandatory)][string]$Gta,
     [Parameter(Mandatory)][string]$CodeWalker,
-    [Parameter(Mandatory)][double]$X,
-    [Parameter(Mandatory)][double]$Y,
+    [double]$X,
+    [double]$Y,
     [ValidateRange(1, 1000)][double]$Radius = 60,
     [Parameter(Mandatory)][string]$Output,
     [string]$Dlc = '',
-    [string]$Archetype,
+    [ValidateNotNullOrEmpty()][string]$Archetype,
+    [Alias('Map')][string]$MapName,
+    [ValidateRange(0, 1000000)][int]$EntityIndex,
     [switch]$InventoryOnly
 )
 
 $ErrorActionPreference = 'Stop'
+$hasX = $PSBoundParameters.ContainsKey('X')
+$hasY = $PSBoundParameters.ContainsKey('Y')
+$byName = !$hasX -and !$hasY
+$hasEntityIndex = $PSBoundParameters.ContainsKey('EntityIndex')
+if ($hasX -ne $hasY -or ($byName -and !$Archetype) -or (!$byName -and ($MapName -or $hasEntityIndex))) {
+    throw 'Pass both -X and -Y, or use -Archetype alone with optional -Map and -EntityIndex.'
+}
 if (![double]::IsFinite($X) -or ![double]::IsFinite($Y) -or ![double]::IsFinite($Radius)) {
     throw 'The coordinates and radius must be finite.'
 }
@@ -88,7 +98,6 @@ if (!$cache.YmapDict.Count -or !$cache.YmapHierarchyDict.Count) {
     throw 'CodeWalker did not load a usable map index. Check the game path and DLC build.'
 }
 
-$radiusSquared = $Radius * $Radius
 $assets = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
 $missing = [Collections.Generic.HashSet[string]]::new()
 $textureHashes = [Collections.Generic.HashSet[uint32]]::new()
@@ -101,10 +110,109 @@ $selectedHash = if ($Archetype -match '^0x[0-9a-f]{1,8}$') {
     [CodeWalker.GameFiles.JenkHash]::GenHash($Archetype.ToLowerInvariant())
 }
 
+$target = $null
+$mapBounds = [Collections.Generic.List[object]]::new()
+$targetCollisions = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+if ($byName) {
+    $targetArchetype = $cache.GetArchetype($selectedHash)
+    if (!$targetArchetype) { throw "No active GTA V archetype found for $Archetype on $($cache.SelectedDlc)." }
+    [Console]::Error.WriteLine("Finding active high-detail placements for $Archetype...")
+    $matches = [Collections.Generic.List[object]]::new()
+    foreach ($entry in $cache.YmapDict.Values) {
+        try { $tile = $cache.RpfMan.GetFile[CodeWalker.GameFiles.YmapFile]($entry) }
+        catch { continue }
+        if (!$tile) { continue }
+        $mapBounds.Add([pscustomobject]@{
+            entry = $entry; min = $tile.CMapData.entitiesExtentsMin; max = $tile.CMapData.entitiesExtentsMax
+        })
+        if ($MapName -and $entry.NameLower -ne ($MapName.ToLowerInvariant() -replace '\.ymap$', '') + '.ymap') {
+            continue
+        }
+        foreach ($candidate in $tile.AllEntities) {
+            if ($candidate.CEntityDef.archetypeName.Hash -ne $selectedHash -or
+                ($hasEntityIndex -and $candidate.Index -ne $EntityIndex)) { continue }
+            $level = [string]$candidate.CEntityDef.lodLevel
+            if ($level -notin 'LODTYPES_DEPTH_HD', 'LODTYPES_DEPTH_ORPHANHD' -and !$MapName) { continue }
+            $matches.Add([pscustomobject]@{ entry = $entry; entity = $candidate; parent = $tile.CMapData.parent })
+        }
+    }
+    if (!$matches.Count) { throw "No active high-detail YMAP placement found for $Archetype." }
+    if ($matches.Count -gt 1) {
+        $ids = ($matches | Sort-Object { $_.entry.Name }, { $_.entity.Index } | ForEach-Object {
+            '{0}#{1} [{2:F2}, {3:F2}, {4:F2}]' -f $_.entry.Name, $_.entity.Index,
+                $_.entity.Position.X, $_.entity.Position.Y, $_.entity.Position.Z
+        }) -join '; '
+        throw "Multiple placements for $Archetype. Select one using -Map and, if needed, -EntityIndex: $ids"
+    }
+    $match = $matches[0]
+    $e = $match.entity
+    $X = $e.Position.X
+    $Y = $e.Position.Y
+    $vertices = foreach ($vx in $targetArchetype.BBMin.X, $targetArchetype.BBMax.X) {
+        foreach ($vy in $targetArchetype.BBMin.Y, $targetArchetype.BBMax.Y) {
+            foreach ($vz in $targetArchetype.BBMin.Z, $targetArchetype.BBMax.Z) {
+                $corner = [SharpDX.Vector3]::new($vx * $e.Scale.X, $vy * $e.Scale.Y, $vz * $e.Scale.Z)
+                $e.Position + [SharpDX.Vector3]::Transform($corner, $e.Orientation)
+            }
+        }
+    }
+    $min = @('X','Y','Z' | ForEach-Object { ($vertices | Measure-Object -Property $_ -Minimum).Minimum })
+    $max = @('X','Y','Z' | ForEach-Object { ($vertices | Measure-Object -Property $_ -Maximum).Maximum })
+    if (!$PSBoundParameters.ContainsKey('Radius')) {
+        $reachX = [Math]::Max([Math]::Abs($X-$min[0]), [Math]::Abs($X-$max[0]))
+        $reachY = [Math]::Max([Math]::Abs($Y-$min[1]), [Math]::Abs($Y-$max[1]))
+        $Radius = [Math]::Min(1000, [Math]::Max(60, [Math]::Ceiling([Math]::Sqrt($reachX*$reachX + $reachY*$reachY) + 15)))
+    }
+    $chain = [Collections.Generic.List[string]]::new()
+    Add-Asset $match.entry
+    $chain.Add($match.entry.Path)
+    $parentHash = $match.parent.Hash
+    $visited = [Collections.Generic.HashSet[uint32]]::new()
+    while ($parentHash -and $visited.Add($parentHash)) {
+        $parentEntry = $cache.GetYmapEntry($parentHash)
+        if (!$parentEntry) { break }
+        Add-Asset $parentEntry
+        $chain.Add($parentEntry.Path)
+        $parentMap = $cache.RpfMan.GetFile[CodeWalker.GameFiles.YmapFile]($parentEntry)
+        if (!$parentMap) { break }
+        $parentHash = $parentMap.CMapData.parent.Hash
+    }
+    $definition = $targetArchetype.BaseArchetypeDef
+    $assetHash = if ($definition.assetName.Hash) { $definition.assetName.Hash } else { $selectedHash }
+    $drawable = switch ([string]$definition.assetType) {
+        'ASSET_TYPE_DRAWABLE' { $cache.GetYdrEntry($assetHash) }
+        'ASSET_TYPE_DRAWABLEDICTIONARY' { $cache.GetYddEntry($targetArchetype.DrawableDict.Hash) }
+        'ASSET_TYPE_FRAGMENT' { $cache.GetYftEntry($assetHash) }
+    }
+    Add-Asset $drawable
+    Add-Asset $targetArchetype.Ytyp.RpfFileEntry
+    $target = [ordered]@{
+        archetype = $targetArchetype.Name
+        hash = '0x{0:X8}' -f $selectedHash
+        ymap = $match.entry.Path
+        ymapChain = $chain.ToArray()
+        entityIndex = $e.Index
+        position = @($X, $Y, $e.Position.Z)
+        rotationQuaternionXYZW = @($e.Orientation.X, $e.Orientation.Y, $e.Orientation.Z, $e.Orientation.W)
+        scale = @($e.Scale.X, $e.Scale.Y, $e.Scale.Z)
+        worldBounds = @{ min = $min; max = $max }
+        ydr = $drawable.Path
+        ytyp = $targetArchetype.Ytyp.RpfFileEntry.Path
+    }
+}
+$radiusSquared = $Radius * $Radius
+
 [Console]::Error.WriteLine('Reading map tiles and collecting dependencies...')
-foreach ($node in $cache.YmapHierarchyDict.Values) {
-    if (!(Test-NearBounds $node.entitiesExtentsMin $node.entitiesExtentsMax)) { continue }
-    $entry = $cache.GetYmapEntry($node.Name.Hash)
+if ($byName) {
+    $surveyEntries = foreach ($tile in $mapBounds) {
+        if ($tile.entry.Path -in $target.ymapChain -or (Test-NearBounds $tile.min $tile.max)) { $tile.entry }
+    }
+} else {
+    $surveyEntries = foreach ($node in $cache.YmapHierarchyDict.Values) {
+        if (Test-NearBounds $node.entitiesExtentsMin $node.entitiesExtentsMax) { $cache.GetYmapEntry($node.Name.Hash) }
+    }
+}
+foreach ($entry in $surveyEntries) {
     if (!$entry) { continue }
     try { $map = $cache.RpfMan.GetFile[CodeWalker.GameFiles.YmapFile]($entry) }
     catch {
@@ -129,7 +237,8 @@ foreach ($node in $cache.YmapHierarchyDict.Values) {
         }
         if ($distance -gt ($Radius + $boundRadius)) { continue }
         $placements.Add([ordered]@{
-            target = ($null -ne $selectedHash -and $hash -eq $selectedHash)
+            target = ($null -ne $selectedHash -and $hash -eq $selectedHash -and
+                      (!$byName -or ($entry.Path -eq $target.ymap -and $entity.Index -eq $target.entityIndex)))
             name = if ($archetypeInfo) { $archetypeInfo.Name } else { $entity.Name }
             hash = '0x{0:X8}' -f $hash
             distanceXY = [Math]::Round($distance, 3)
@@ -171,6 +280,10 @@ foreach ($node in $cache.YmapHierarchyDict.Values) {
         }
         $physicsHash = $type.physicsDictionary.Hash
         Add-Dependency ($cache.GetYbnEntry($physicsHash)) $physicsHash 'physicsDictionary'
+        if ($byName -and $hash -eq $selectedHash -and $physicsHash) {
+            $physicsEntry = $cache.GetYbnEntry($physicsHash)
+            if ($physicsEntry) { $targetCollisions.Add($physicsEntry.Path) | Out-Null }
+        }
     }
 }
 
@@ -182,6 +295,14 @@ foreach ($cacheFile in $cache.AllCacheFiles) {
         Add-Dependency $entry ($bound.Name.Hash) 'sectorCollision'
         if (!$entry) { continue }
         $collisions.Add([ordered]@{ path = $entry.Path; layer = $bound.Layer })
+        $sharesBuildingArchive = $byName -and $target.ydr -and
+            [IO.Path]::GetDirectoryName($entry.Path) -eq [IO.Path]::GetDirectoryName($target.ydr)
+        if ($byName -and ($sharesBuildingArchive -or (
+            $bound.Min.X -le ($max[0]+1) -and $bound.Max.X -ge ($min[0]-1) -and
+            $bound.Min.Y -le ($max[1]+1) -and $bound.Max.Y -ge ($min[1]-1) -and
+            $bound.Min.Z -le ($max[2]+2) -and $bound.Max.Z -ge ($min[2]-3)))) {
+            $targetCollisions.Add($entry.Path) | Out-Null
+        }
         $name = [IO.Path]::GetFileNameWithoutExtension($entry.NameLower)
         if (!$name.StartsWith('hi@')) {
             $hiHash = [CodeWalker.GameFiles.JenkHash]::GenHash('hi@' + $name)
@@ -228,13 +349,15 @@ foreach ($entry in ($assets.Values | Sort-Object Path)) {
     $exported.Add([ordered]@{ source = $entry.Path; xml = $relative })
 }
 $report = [ordered]@{
-    schemaVersion = 1
+    schemaVersion = 2
     edition = 'legacy'
     dlc = $cache.SelectedDlc
     centerXY = @($X, $Y)
     radius = $Radius
     requestedArchetype = $Archetype
     targetMatches = @($placements | Where-Object { $_.target }).Count
+    target = $target
+    targetCollisionCandidates = @($targetCollisions | Sort-Object)
     inventoryOnly = [bool]$InventoryOnly
     placements = @($placements | Sort-Object { $_.distanceXY }, { $_.map }, { $_.entityIndex })
     sectorCollisions = $collisions.ToArray()

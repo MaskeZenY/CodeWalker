@@ -6,6 +6,22 @@ This PowerShell 7 CLI reads a local GTA V Legacy installation with an existing C
 
 Use the directory containing `CodeWalker.Core.dll`, `SharpDX.dll` and `SharpDX.Mathematics.dll`. CodeWalker dev46 is the tested build. Supply the actual paths and in-game world coordinates.
 
+### Start from a building name
+
+```powershell
+python ./MapSurvey/Prepare-MloBuilding.py bh1_49_bld_chrch --gta 'E:/Grand Theft Auto V' --codewalker 'E:/CodeWalker30_dev46'
+```
+
+This command runs a survey and prepares a reference `.blend` through the open Blender MCP session with Sollumz enabled. It resolves the active YMAP instance by name, imports its map hierarchy, linked drawable and physical collision candidates, checks the world transform against CodeWalker, measures the visual geometry and reports unresolved texture references. It saves the editable reference and `releve-batiment.json`. Use `--uvx` if uvx is outside PATH. Installations can be provided by `MAPSURVEY_GTA` and `MAPSURVEY_CODEWALKER`. If an archetype has multiple placements, the CLI reports the candidates and accepts `--map` and `--entity-index` to select one.
+
+The default project location is `Documents/Mapping/<archetype>/`. Source exports are kept in `source/survey/`, the Blender file in `blender/` and the reference report in `validation/`. The project reserves `exports/xml/` for intermediate mapping exports and `resource/stream/` for the final FiveM binaries. A repeat command reuses a complete, matching reference. Override the location with `--output` or change the default parent with `MAPSURVEY_PROJECTS`.
+
+Use the prepared scene for architectural planning and editing. The measured bounds describe the outer visual asset; usable interior and openings still need to be established from the actual mesh and inspections. The building command leaves the GTA archives read-only.
+
+### Survey only
+
+Pass `-Archetype bh1_49_bld_chrch` without `-X` or `-Y` for the by-name survey without starting Blender. To explicitly center the survey on a given point, use coordinates:
+
 ```powershell
 pwsh -NoProfile -File ./MapSurvey/Survey-GtaArea.ps1 `
   -Gta 'E:/Grand Theft Auto V' `
